@@ -1,0 +1,2 @@
+# Large SEC filings are intentionally excluded from version control.
+# See .gitignore: data/raw_pdfs/*.pdf and data/markdown/*.md

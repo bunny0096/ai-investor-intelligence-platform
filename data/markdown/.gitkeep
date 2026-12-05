@@ -1,0 +1,2 @@
+# Parsed markdown output from SEC filings is intentionally excluded from version control.
+# See .gitignore: data/markdown/*.md
