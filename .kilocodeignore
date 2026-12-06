@@ -1,0 +1,26 @@
+# Kilo code-indexing exclusions
+# Mirror .gitignore plus anything heavy or generated that should not be indexed.
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Frontend / build output
+node_modules/
+frontend/dist/
+.vite/
+
+# Large data (SEC filings) — kept out of Git, excluded from indexing
+data/raw_pdfs/
+data/markdown/
+
+# Secrets & env
+.env
+.env.*
+!.env.example
+
+# VCS & OS
+.git/
+.DS_Store

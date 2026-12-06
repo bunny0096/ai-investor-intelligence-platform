@@ -1,0 +1,6 @@
+// Kilo project configuration for the AI-Powered Investor Intelligence Platform.
+// This file is intentionally minimal; add project-specific settings here
+// (permissions, MCP servers, model/agent selection) as the project evolves.
+// Keep this file valid JSONC so it never breaks Kilo.
+{
+}

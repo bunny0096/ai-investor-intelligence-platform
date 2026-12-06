@@ -1,0 +1,32 @@
+# Core web framework
+fastapi
+uvicorn[standard]
+pydantic
+pydantic-settings
+
+# Settings / config
+python-dotenv
+
+# LLM + embedding orchestration
+langchain-core
+langchain-ollama
+langchain-openai
+langchain-pinecone
+openai
+
+# Vector store
+pinecone
+
+# PDF ingestion
+pymupdf
+pypdf
+
+# Persistence
+sqlalchemy
+pyodbc
+
+# HTTP client (used by pipeline modules for Ollama / local services)
+httpx
+#
+# NOTE: pin these versions (add "==X.Y.Z") at the end of Phase 1 once the stack
+# runs cleanly, to keep builds reproducible.
