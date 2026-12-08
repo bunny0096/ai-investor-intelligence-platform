@@ -1,109 +1,95 @@
-# Phase 6 Plan — Pinecone Vector Store & Ingestion
+# Phase 7 Plan — Structured Financial KPI Extraction Pipeline
 
 ## Context
 
-Phase 6 wires the existing pipeline outputs (Phases 2–5: PDF → Markdown → semantic `Chunk`s with Ollama embeddings) into the Pinecone index `investor-intelligence` (768-dim, cosine), with idempotent re-ingestion and a clean query API for later RAG.
+Phase 7 turns ingested filings into normalized, validated KPI records for `TSLA`, `AAPL`, `MSFT` (and any ingested `(ticker, fiscal_year)`), using **local Ollama only** (`OllamaLLMClient` / `qwen3.5:4b` for extraction, `PineconeStore` + `OllamaEmbedder` for retrieval mode). Output is a clean JSON data contract ready for Phase 8 (Azure SQL `kpis` table: `metric_name, value, unit, period, source_page, confidence` — see `backend/database/azure_sql.py:insert_kpis`).
 
 **Repo facts (verified):**
-- `backend/vectorstore/pinecone_store.py` exists but is broken for current `Chunk`s: `upsert()` reads `chunk.id` (AttributeError — `Chunk` has `chunk_id`) and `_record_metadata` reads `chunk.metadata` (doesn't exist — `Chunk` exposes `as_record()`).
-- `Chunk` (in `backend/chunking/semantic_chunker.py`) carries: `chunk_id` (deterministic SHA-256, 64 chars), `company`, `ticker`, `fiscal_year` (int), `section`, `page_number` (int), `text`, `chunk_index` (int). No `source_file` field.
-- `data/markdown/` and `data/raw_pdfs/` are empty (`.gitkeep` only) — live checks must use synthetic in-memory chunks, and any sample file must be cleaned up.
-- Callers to stay compatible with: `rag/rag_pipeline.py` (`PineconeStore()` default ctor; `store.query(vector, top_k=, filters={"ticker": ...})`; `RetrievedChunk.text/.score/.metadata`; `_source_label` reads `metadata["ticker"]`/`metadata["document"]`), and `api/routes/documents.py` (`PineconeStore().upsert(vectors, chunks, namespace=request.ticker)`).
-- `.env.example` has `PINECONE_API_KEY`, `PINECONE_INDEX`, deprecated `PINECONE_ENVIRONMENT`; no `PINECONE_HOST` / `PINECONE_INDEX_NAME`.
-- No `.env` exists in the repo (gitignored). Ollama (localhost:11434, `nomic-embed-text` 768-dim) is up locally; `PINECONE_API_KEY` availability unknown — live checks must be gated.
-- Deps: `pinecone==7.3.0` pinned; `httpx`, `python-dotenv`, `langchain-ollama` already in `backend/requirements.txt`. Test style: pytest, fakes injected via constructor/monkeypatch, live tests `skipif`-gated on reachability (see `tests/test_ollama_llm.py`).
-- Guardrails: embeddings = local Ollama only; no new frameworks/deps; leaf layers don't import upward — `ingestion/ingest_pinecone.py` (user-specified location) will import `chunking` + `vectorstore`, a documented deviation for this phase (note it in the commit message).
+- `backend/extraction/kpi_extractor.py` currently: `KPI` dataclass (`metric_name, value: float, unit, period, confidence` + `to_dict()`), `KPIRecord(BaseModel)` (`metric_name, value: float, unit, period, confidence`), `KPIPayload(BaseModel)` (`kpis: list[KPIRecord]`, `citations: list[str]`), `KPIExtractor(llm).extract(text, ticker)` via `llm.generate_structured(prompt, schema=KPIPayload, system=_SYSTEM)`. All LLM work already runs on `OllamaLLMClient`.
+- **Consumer to stay compatible with:** `backend/api/routes/documents.py` builds `KPIModel(metric_name=k.metric_name, value=k.value, unit=k.unit, period=k.period, confidence=k.confidence)` and passes `[k.to_dict()]` to `db.insert_kpis`. `KPIModel.value` is `float` (required) in `api/schemas.py`.
+- `PineconeStore.similarity_search(text, top_k, ticker, fiscal_year, ...)` exists (Phase 6) — note the **live index is document-schema**, so Pinecone mode will raise `PineconeConfigError` until it's recreated; markdown mode must be fully independent of Pinecone.
+- `data/markdown/` holds `APPLE_2024.md`, `MICROSOFT_2024.md`, `TESLA_2024.md`; `chunking.semantic_chunker.parse_entity_metadata` maps them to ticker/fiscal_year (`MICROSOFT_2024` → MSFT/2024); `Chunk` has `chunk_id, company, ticker, fiscal_year, section, page_number, text, chunk_index` + `as_record()`.
+- `data/extracted_kpis/` does not exist yet. `OllamaLLMClient.generate_structured` validates against a Pydantic `BaseModel` and strips thinking blocks; `OLLAMA_DISABLE_THINKING=true` is the default.
+- Guardrail: `extraction/` is a leaf layer (`extraction → database`); importing `vectorstore` is a **documented deviation for this phase** (same pattern as `ingestion/ingest_pinecone.py` in Phase 6) — Pinecone imports must be **lazy (inside the function)** to keep the module import-safe without Pinecone installed. Note it in the commit message.
+- Tests: pytest with dependency-injected fakes (see `tests/test_pinecone_store.py` fakes), `tests/conftest.py` already makes `backend/` importable; live tests `skipif`-gated on Ollama reachability.
+
+## Decisions (no clarifying questions needed)
+- **Canonical numeric scale:** currency KPIs normalize to **raw USD** (`millions` → ×1e6, `billions` → ×1e9, `thousands` → ×1e3); `Operating Margin` in **percent** (0–100). Keep the original display (`value_display`, e.g. `"$94.9B"`) and the reported scale alongside.
+- **`KPI.value` becomes `float | None`** (missing metric → `None` + `confidence 0.0`); one-line compat filter in `documents.py` so the API response model (`KPIModel.value: float`) never receives `None`.
+- **Derived metrics:** FCF = Operating Cash Flow − CapEx; Operating Margin = Operating Income / Revenue × 100 (only when the filing doesn't report them directly). `derived=True` + methodology note; confidence = min(component confidences).
+- **Auxiliary metrics** (`capital_expenditures`, `operating_income`) are requested at the payload level for derivation, not part of the 6 KPIs.
+- Output contract: `data/extracted_kpis/{TICKER}_{FISCAL_YEAR}_kpis.json` (gitignored like `data/markdown/`, dir kept with `.gitkeep`), JSON also available on stdout via `--json`.
 
 ## File changes
 
-### 1. `backend/vectorstore/ollama_embeddings.py` (NEW)
-`OllamaEmbedder` — local-Ollama embedding with batching, retry/backoff, dimension check.
-- Loads `.env` from repo root + `backend/` via `python-dotenv` (absolute paths, same pattern as `llm/ollama_llm.py`).
-- Env config with defaults: `OLLAMA_BASE_URL` (`http://localhost:11434`), `OLLAMA_EMBEDDING_MODEL` (`nomic-embed-text`), `OLLAMA_EMBED_BATCH_SIZE` (32), `OLLAMA_EMBED_MAX_RETRIES` (3).
-- Calls native `POST {OLLAMA_BASE_URL}/api/embed` via `httpx` (`{"model": ..., "input": [texts]}`) — true batching, one request per batch. (Native endpoint preferred over `langchain_ollama.OllamaEmbeddings` which embeds one doc per call; no new deps.)
-- Retry: exponential backoff + jitter on `httpx.TransportError`, timeouts, and 5xx; **no retry on 4xx** (clear error). Same helpers style as `llm/ollama_llm.py` (`_is_retryable`, `_retry_delay`).
-- `embed_batch(texts) -> list[list[float]]`: chunk into batches, log batch progress (`i/n`), validate every vector has `EXPECTED_DIMENSION = 768` — mismatch raises `OllamaEmbeddingError` with the model + actual dim (fail loudly). `embed_query(text) -> list[float]` (single-item batch).
-- `check_model_available()`: `GET /api/tags`, raise `OllamaEmbeddingError` ("start Ollama / `ollama pull nomic-embed-text`") when stopped/model missing — same pattern as `llm.ollama_llm.validate_ollama`.
-- Constructor: no network I/O; accepts `base_url`, `model`, `batch_size`, `max_retries`, `timeout` overrides (testability).
+### 1. `backend/extraction/kpi_extractor.py` (EXTEND — preserve existing names/behavior)
+- **New `Citation` dataclass:** `section: str|None, page_number: int|None, source_file: str|None, chunk_id: str|None, quote: str|None`; `to_dict()`.
+- **Extend `KPIRecord`** (backward-compatible, all new fields optional/defaulted): `value: float | None`, `value_display: str|None`, `scale: str|None` (`millions|billions|thousands|percent|unspecified`), `confidence: float|None`, `citations: list[CitationModel]` (Pydantic mirror of `Citation`). Keep `KPIPayload.kpis` + `KPIPayload.citations`; add `auxiliary: AuxiliaryMetrics` (pydantic: `capital_expenditures: KPIRecord|None`, `operating_income: KPIRecord|None`) and `methodology: dict[str,str]` (defaults empty).
+- **Extend `KPI` dataclass** (existing fields unchanged, new ones defaulted): `value: float | None`, `ticker: str|None`, `fiscal_year: int|None`, `currency: str = "USD"`, `derived: bool = False`, `value_display: str|None`, `scale: str|None`, `citations: list[Citation] = []`. `to_dict()` adds `source_page` (first citation's page — matches Phase 8 DB column), `derived`, `currency`, `ticker`, `fiscal_year`, `value_display`, `scale`, `citations`; existing keys kept.
+- **Pure normalization helpers** (unit-testable, no I/O):
+  - `parse_displayed_value(display: str|None) -> tuple[float|None, str|None]` — regex-parse `$1,234M` / `1.2B` / `37.5%` / `(500)` (parentheses = negative), returning raw number + detected scale.
+  - `to_canonical(value: float|None, scale: str|None, metric_kind: str) -> float|None` — apply scale factor for `USD` metrics; percent stays as-is (0–100).
+  - `clamp_confidence(v) -> float` — clamp to [0,1]; missing → 0.0.
+  - `derive_fcf(ocf, capex, ...) -> KPI|None` and `derive_operating_margin(op_income, revenue, ...) -> KPI|None` — `derived=True`, `value_display` formula note, `methodology` text, confidence = min of inputs.
+- **Prompt (6 KPIs):** `_build_prompt` rewritten to request exactly: `Revenue, Net Income, Operating Cash Flow, Free Cash Flow, Total Debt, Operating Margin` plus auxiliary `capital_expenditures` + `operating_income`, each with `value_display`, `scale`, `confidence`, and citations (`section`, `page_number`, `chunk_id` when given). Instruct: report what the filing says; omit (null) what it doesn't; never invent numbers.
+- **Extend `KPIExtractor`:**
+  - `extract(text, ticker=None, fiscal_year=None, chunks=None)` — direct mode: same LLM call, then post-process: canonical values, derived FCF/margin, missing → `value=None, confidence=0.0`, clamp confidence, attach citations (chunk section/page/chunk_id when `chunks` provided). Returns `list[KPI]` (all 6, including missing-as-None when `fiscal_year` given — the "full record" mode; without `fiscal_year` keep current found-only behavior for the API path).
+  - NEW `extract_for_filing(ticker, fiscal_year, source="markdown"|"pinecone", store=None, chunker=None, llm=None, top_k=6)` → `KPIExtractionResult` (dataclass: `ticker, fiscal_year, currency, period="FY{year}", source, generated_at, kpis: list[KPI], auxiliary: dict, methodology: dict, error: str|None`; `to_dict()` = the Phase-8-ready JSON contract).
+    - `markdown`: locate `data/markdown/{NAME}_{YEAR}.md` (+ `_10K` variant) via filename scan + `parse_entity_metadata`, chunk with `SemanticChunker().chunk_file` (or reuse text directly), extract.
+    - `pinecone` (documented guardrail deviation; **lazy import** of `PineconeStore`): 3 targeted `similarity_search` queries (constants in module): operations ("consolidated statements of operations total revenue net income operating income"), balance sheet ("total debt short-term borrowings long-term debt notes payable"), cash flows ("cash flows from operating activities capital expenditures purchases of property and equipment"), each `top_k=6` filtered by `ticker`/`fiscal_year`; dedupe by `chunk_id`, order by score, concatenate chunk texts (with `[i] section/page` headers) as the extraction context; citations from `RetrievedChunk.metadata`.
+- Keep `_SYSTEM`, `KPIPayload`, `KPIRecord`, `KPIExtractor.__init__(llm=None)` signatures intact.
 
-### 2. `backend/vectorstore/pinecone_store.py` (REWRITE in place)
-Keep public names `PineconeStore`, `RetrievedChunk`; constructor stays callable with no args.
+### 2. `backend/extraction/run_kpi_extraction.py` (NEW — orchestrator + CLI)
+- `discover_targets(input_dir=Path("data/markdown"), tickers=None, fiscal_year=None) -> list[(ticker, fiscal_year)]` — from `parse_entity_metadata` over `*.md` (same convention as `ingest_pinecone`); when no tickers given, restrict to spec targets `TSLA/AAPL/MSFT` when present.
+- `run_extraction(tickers, fiscal_year, source="markdown", dry_run=False, out_dir=Path("data/extracted_kpis")) -> ExtractionSummary`: per-target `KPIExtractor(...).extract_for_filing(...)`; `dry_run=True` resolves targets + (markdown mode) chunks, logs counts, makes **no LLM calls and writes nothing**; failures isolated per target (`failed: [{ticker, fiscal_year, error}]`), matching `ingest_pinecone`'s `IngestSummary` pattern.
+- Output: one JSON file per target `{out_dir}/{TICKER}_{YEAR}_kpis.json` (content = `KPIExtractionResult.to_dict()`); `--json` prints the combined list to stdout instead; `--limit N` optional.
+- `main()` CLI: `--ticker` (repeatable), `--fiscal-year`, `--source [pinecone|markdown]` (default `markdown`), `--dry-run`, `--json`, `--out-dir`, `--limit`; JSON summary to stdout (same style as `ingest_pinecone`/`semantic_chunker` CLIs).
 
-**Pinecone SDK v7.3.0 compatibility (mandatory):**
-- Initialize the client WITHOUT `host`: `pc = Pinecone(api_key=api_key)` so `pc.describe_index(index_name)` hits the control plane cleanly.
-- Pass `host` at index-handle creation: `pc.Index(name=index_name, host=host)` when `host` is provided, else `pc.Index(index_name)`.
-- `index.upsert()` takes dict vectors `{"id": vid, "values": vec, "metadata": meta}` (or 3-tuples `(vid, vec, meta)`) — NOT 4-tuples; `namespace` is a top-level kwarg: `index.upsert(vectors=batch, namespace=namespace)`.
+### 3. `data/extracted_kpis/.gitkeep` (NEW) + `.gitignore`
+- Add `data/extracted_kpis/*` (keep `.gitkeep`), mirroring the `data/markdown/` pattern; generated JSON never committed.
 
-- Loads `.env` (repo root + `backend/`) via `python-dotenv`; config resolution:
-  - `PINECONE_API_KEY` (required → `PineconeConfigError` with actionable message, no secret values echoed).
-  - Index name: `index_name` arg → `PINECONE_INDEX` → `PINECONE_INDEX_NAME` → default `investor-intelligence`.
-  - `PINECONE_HOST` (optional, passed to `pc.Index(name=..., host=host)`; NOT to the client). **Never read `PINECONE_ENVIRONMENT`** (deprecated; ignored).
-- `PineconeStore(index_name=None, api_key=None, host=None, index=None, check_dimension=True)` — `index` param injects a pre-built Pinecone index handle for tests (keeps `Pinecone(...)` construction out of unit tests).
-- `verify_index()` (lazy, once, called from `upsert`/`query`): `describe_index(index_name)` on the control-plane client (v7.3.0: `pc.describe_index(index_name)`; fall back to the handle's `describe_index_sync()` only if the client method is absent — tolerate failure with a warning); when the response exposes `dimension` and it differs from 768 → raise `PineconeConfigError` ("index X is N dims, expected 768 (nomic-embed-text). Recreate the index with `--dimension 768 --metric cosine`").
-- `upsert(vectors, chunks, namespace=None, source_file=None) -> int` (back-compatible signature):
-  - Record ID: `getattr(chunk, "chunk_id") or getattr(chunk, "id") or sha256(text)` — deterministic → re-running ingestion is idempotent (Pinecone upserts overwrite same IDs).
-  - Metadata (Pinecone-safe: str/int/float/bool only; keys `[a-zA-Z0-9_]+`): `ticker`, `company`, `fiscal_year` (int), `section`, `page_number` (int), `chunk_index` (int), `text` (truncated to 30 000 chars with a warning — Pinecone metadata limit is 32 KB/vector), optional `source_file`, and `document` alias = `source_file` or chunk `section` (keeps rag `_source_label` working).
-  - Batching: split into `PINECONE_UPSERT_BATCH_SIZE` (default 32); each batch call is `index.upsert(vectors=[{"id": vid, "values": vec, "metadata": meta}, ...], namespace=namespace)` (dict vectors + top-level `namespace` kwarg per SDK 7.3.0); log per-batch progress; return total count.
-  - Length-mismatch between `vectors` and `chunks` → `ValueError`.
-- `query(vector, top_k=5, namespace=None, filters=None) -> list[RetrievedChunk]` (unchanged contract): map `matches` → `RetrievedChunk(text=meta.get("text",""), score, metadata)`; pass `filter=filters` straight through (None when no filters — Pinecone treats it as no filter).
-- NEW `similarity_search(text, top_k=5, ticker=None, fiscal_year=None, namespace=None, embedder=None) -> list[RetrievedChunk]`: builds the Pinecone `filter` dict adding ONLY non-`None` keys — `{"ticker": ticker}` when ticker is not None, `{"fiscal_year": fiscal_year}` when fiscal_year is not None; when neither is active pass `filter=None` (never `{}`); embeds the query via injected/default `OllamaEmbedder`, delegates to `query`.
-- NEW `delete(ids, namespace=None) -> int`: thin `index.delete(ids=ids, namespace=namespace)` wrapper (used by live-test cleanup).
+### 4. `backend/api/routes/documents.py` (MINIMAL compat edit)
+- Filter `value is None` KPIs before building `KPIModel` (and before `db.insert_kpis`) so the Phase-10 API contract (`KPIModel.value: float`) stays valid. No other API changes.
 
-### 3. `backend/ingestion/ingest_pinecone.py` (NEW) — orchestrator + CLI
-- `ingest_markdown_files(input_dir=Path("data/markdown"), store=None, embedder=None, chunker=None, limit=None, dry_run=False) -> IngestSummary`:
-  - Discover `*.md` / `*_10K.md` via `chunking.semantic_chunker.parse_entity_metadata` (skip malformed names, warn).
-  - Per file: `chunker.chunk_file(path)` → chunks; batch-embed with `embedder.embed_batch([c.text ...])`; `store.upsert(vectors, chunks, source_file=path.name)` (namespace left to store default `None`; filterability comes from metadata `ticker`/`fiscal_year`).
-  - `IngestSummary` dataclass: `files`, `chunks`, `upserted`, `failed` (per-file error list, batch keeps running — same pattern as `chunk_directory`).
-  - `dry_run=True`: chunk + embed, log what would be upserted, no store I/O.
-  - Idempotency: deterministic `chunk_id`s → re-runs overwrite the same vectors (log count).
-- `main()` CLI (`python -m ingestion.ingest_pinecone` or via `backend/` path): `--input-dir`, `--limit`, `--dry-run`, `--verify` (runs `store.verify_index()` only). Prints JSON summary (matches `semantic_chunker` CLI style).
-- **Guardrail deviation (document in commit):** this module calls `chunking` + `vectorstore` (normally only `rag/`/`api/` may call multiple layers); it is the Phase-6 ingestion entrypoint as specified by the task.
+### 5. `tests/test_kpi_extractor.py` (NEW)
+- Fakes: `FakeLLM` (scripted `generate_structured`/`extract_json` returning `KPIPayload` from canned JSON — covers all 6 KPIs + auxiliaries), `FakeStore` (records `similarity_search` calls, returns canned `RetrievedChunk`s with metadata), sample 10-K excerpt constants (Statements of Operations / Balance Sheet / Cash Flows with realistic tables, `in millions`, parenthesized negatives, one figure `in billions`).
+- Cases:
+  - All 6 KPIs extracted with citations (section/page/chunk) preserved from markdown chunks.
+  - Scale normalization: `94,930` millions → 94_930_000_000; `2.7B` → 2_700_000_000; `37.5%` → 37.5 (unit `percent`); `(1,234)` → negative.
+  - Derived FCF (OCF − CapEx) marked `derived=True` + methodology note; derived Operating Margin when not stated; non-derived when filing reports it.
+  - Missing metric → `value=None, confidence=0.0`, no hallucinated numbers (FakeLLM omits the metric).
+  - Confidence clamping (LLM returns 1.5 → 1.0).
+  - Pinecone mode: 3 targeted queries issued with `ticker`/`fiscal_year` filters, dedupe by `chunk_id`, citations from metadata; `store` failure → `KPIExtractionResult.error` (no crash).
+  - `extract_for_filing` markdown mode on `tmp_path` sample file (uses `parse_entity_metadata` naming `MSFT_2024.md`).
+  - `KPI.to_dict()` contains all Phase-8 keys (`metric_name, value, unit, period, source_page, confidence`, plus new ones) and is accepted shape by `AzureSQL.insert_kpis` param mapping (assert key presence, no DB call).
+  - CLI/orchestrator: `run_extraction` dry-run writes nothing (no files, no LLM calls); real run (fakes) writes one JSON per target with the full contract; `--json`/stdout path via `main()` with monkeypatched argv (pattern from `test_ingest_pinecone`).
+- Live smoke (gated, `skipif` like `test_ollama_llm.py._ollama_reachable`): real `OllamaLLMClient` + markdown mode on a small realistic 10-K excerpt (no Pinecone, no files written) → assert ≥4 of 6 KPIs non-None, `value_display` present, confidence in [0,1].
 
-### 4. `.env.example` (EDIT)
-- Add under Pinecone section: `PINECONE_HOST=` (optional, for self-hosted/On-Demand custom host) and `PINECONE_INDEX_NAME=investor-intelligence` (alias of `PINECONE_INDEX`).
-- Comment `PINECONE_ENVIRONMENT` line as *deprecated, ignored by the code* (keep the line so existing `.env` files don't break).
-- Do NOT create/modify `.env`.
-
-### 5. Tests (NEW)
-- `tests/test_ollama_embeddings.py`: fake `httpx` transport (inject a fake `client`/`transport` or monkeypatch `OllamaEmbedder._post`) — batch splitting, retry-then-success on 429/500, no retry on 400, dimension-mismatch error, `check_model_available` errors (server down / model missing).
-- `tests/test_pinecone_store.py`: fake client + index handles (record `upsert`/`query`/`delete`/`describe_index` calls) injected via `PineconeStore(index=fake)`:
-  - missing `PINECONE_API_KEY` → `PineconeConfigError` (message contains no secret), `PINECONE_INDEX_NAME`/`PINECONE_HOST` resolution (`host` goes to `pc.Index(...)`, never to the client), `PINECONE_ENVIRONMENT` ignored.
-  - `upsert` with `Chunk` records (from `semantic_chunker`, using `FakeEmbedder`-style chunks): vectors are dicts `{"id", "values", "metadata"}` (NOT 4-tuples) and `namespace` is a top-level kwarg of the batch call; metadata keys + int types + `text` truncation; batch splitting; `chunk_id` used as ID; length-mismatch error; deterministic re-upsert (same IDs on identical chunks).
-  - dimension-mismatch in describe → `PineconeConfigError` with actionable message; describe failure → warn, continue.
-  - `query` filter passthrough (`filters=None` stays `None`, no `{}` substitution) + `RetrievedChunk` mapping; `delete` passthrough.
-  - `similarity_search` with fake embedder: ticker only → `{"ticker": ...}`; both → both keys; neither → `filter=None` (never a dict containing `None` values, never `{}`).
-- `tests/test_ingest_pinecone.py`: `tmp_path` with a synthetic `MSFT_2025.md` (page markers + headings + table), fake chunker (windowed, `embedder=None` pattern from chunker tests) + fake store/embedder: file discovery, entity metadata, dry-run (no store calls), per-file failure isolation, idempotent re-run (same chunk IDs).
-- Live smoke test (gated, `skipif` like `test_ollama_llm.py`): enabled only when `PINECONE_API_KEY` is set **and** Ollama reachable **and** `nomic-embed-text` present. Upsert 2–4 synthetic chunks (short deterministic IDs like `phase6-test-<sha256[:20]>`), `query`/`similarity_search` back, assert retrieval, then `delete(ids)` to clean up. Must not write files into `data/`.
-
-### 6. Docs (EDIT, minimal)
-- `README.md`: update the `vectorstore/` layout line (mention `ollama_embeddings.py`, `ingest_pinecone.py`) if the layout block exists.
-- `AGENTS.md` Phase 6 line: keep; no phase-list changes needed.
-- No PRD changes; do not implement Phase 7/8/9+ features.
+### 6. Docs (minimal)
+- `README.md` layout: `data/` line gains `extracted_kpis/` (gitignored, `.gitkeep`); Phase 7 row already correct ("local Ollama").
+- `AGENTS.md`: no change needed (Phase 7 already "KPI extraction (local Ollama)").
+- No PRD changes; **do not implement Phase 8** (no DB writes, no `azure_sql` changes).
 
 ## Out of scope
-- `api/routes/documents.py` already calls the stale `chunker.chunk(text, metadata)` API (pre-existing breakage, Phase 10 concern) — leave untouched; store back-compat keeps the `upsert(vectors, chunks, namespace=...)` shape valid.
-- No namespace-strategy changes in `rag/rag_pipeline.py` (it queries without namespace, which searches all namespaces — compatible).
-- No new dependencies; no Azure OpenAI; `AZURE_SQL_*` untouched.
+- Phase 8 Azure SQL ingestion (JSON files are the hand-off; `to_dict()` already aligns with `insert_kpis` columns).
+- Pinecone document-schema fix (Phase 6 finding) — Pinecone mode degrades to a recorded error until the index is recreated; markdown mode is the default.
+- Multi-year / quarterly KPIs, non-USD currencies, and ticker lists beyond what's discovered.
 
 ## Execution order
-1. `vectorstore/ollama_embeddings.py` + its tests.
-2. Rewrite `vectorstore/pinecone_store.py` + tests (fake-index injection).
-3. `ingestion/ingest_pinecone.py` + tests.
-4. `.env.example` + README touch-ups.
+1. Extend `kpi_extractor.py` (types + normalization + prompt + two modes).
+2. `run_kpi_extraction.py` orchestrator/CLI + `data/extracted_kpis/.gitkeep` + `.gitignore`.
+3. `documents.py` one-line None-filter.
+4. Tests.
 5. Verify.
 
 ## Verification
-- `python -m compileall backend tests` (clean).
-- `.venv/bin/python -m pytest tests -q` (all green; live test skips gracefully without `PINECONE_API_KEY`).
-- CLI dry-run on empty `data/markdown`: `cd backend && ../.venv/bin/python -m ingestion.ingest_pinecone --dry-run` → clean "0 files" summary (proves wiring without credentials).
-- If `PINECONE_API_KEY` is present in env: run the live upsert→query→delete smoke check (it self-cleans synthetic vectors); report result.
-- `grep -ri "azure_openai\|AZURE_OPENAI"` over `backend/`, `tests/` → zero hits (regression check).
+- `python -m compileall backend tests` clean.
+- `.venv/bin/python -m pytest tests -q` all green (live smoke runs — Ollama is up; Pinecone live stays skipped, no new dependency on it).
+- CLI demo on real data: `cd backend && ../.venv/bin/python -m extraction.run_kpi_extraction --ticker MSFT --fiscal-year 2024 --dry-run` → targets resolved, 0 LLM calls, clean summary; then a real run (markdown source) writes `data/extracted_kpis/MSFT_2024_kpis.json` (show a snippet in the report).
+- `grep -ri "azure_openai\|AZURE_OPENAI" backend/ tests/` → zero hits (regression).
+- `git status`: no `.env` touched, no generated JSON staged (gitignored).
 
 ## Risks / notes
-- **Pinecone SDK v7.3.0 (mandatory compatibility):**
-  - `pc = Pinecone(api_key=api_key)` WITHOUT `host` (control-plane `describe_index` must be clean); `host` goes to `pc.Index(name=..., host=host)` (or `pc.Index(index_name)` when no host).
-  - `index.upsert(vectors=[{"id","values","metadata"}, ...], namespace=namespace)` — dict vectors (or 3-tuples `(id, values, metadata)`), `namespace` as a top-level kwarg. No 4-tuples.
-  - `filter` dict contains only non-`None` keys; pass `filter=None` (never `{}`) when no filters are active.
-- Pinecone metadata 32 KB/vector → `text` truncation (30 000 chars, logged).
-- `nomic-embed-text` must be pulled (`ollama pull nomic-embed-text`) before live checks; error message says so.
-- Upsert batch size 32 default, `PINECONE_UPSERT_BATCH_SIZE` override; drop it if the API rejects batches.
+- `qwen3.5:4b` is small: extraction accuracy on dense tables is imperfect — mitigations: section-targeted context (not whole filing), explicit "omit rather than invent" instruction, confidence gating, derived-metric cross-checks. Live smoke asserts structure + a few known values, not perfection.
+- LLM JSON may miss `scale` when the filing states "in millions" once for a table — prompt says to use the table's stated units; missing scale → `unspecified` + value kept as displayed number (no silent ×1e6).
+- `KPI.value` Optional-ness: only `documents.py` consumes `KPI` today; the filter edit keeps it sound. `insert_kpis` (Phase 8) will receive `None`-free rows from the filtered route; standalone JSON files may contain `value: null` by design.

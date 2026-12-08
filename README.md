@@ -34,12 +34,12 @@ backend/            Python pipeline + FastAPI service
   chunking/         semantic chunker
   llm/              Local Ollama LLM client
   vectorstore/      Pinecone store + Ollama embedder
-  extraction/       KPI extractor
+  extraction/       KPI extractor (kpi_extractor.py + run_kpi_extraction.py)
   database/         Azure SQL (schema.sql + azure_sql.py)
   rag/              RAG pipeline
   api/              FastAPI app + REST routes
 frontend/           React + TypeScript UI (nginx-served)
-data/               raw_pdfs/ and markdown/ (gitignored, .gitkeep tracked)
+data/               raw_pdfs/, markdown/ and extracted_kpis/ (gitignored, .gitkeep tracked)
 docs/PRD.md         product requirements & phase plan
 .kilo/rules/        architecture guardrails for AI agents
 ```

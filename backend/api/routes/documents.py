@@ -41,7 +41,9 @@ def ingest(request: IngestRequest) -> IngestResponse:
     PineconeStore().upsert(vectors, chunks, namespace=request.ticker)
 
     extractor = KPIExtractor()
-    kpis = extractor.extract(text_content, ticker=request.ticker)
+    # API contract: KPIModel.value is a required float, so KPIs without a
+    # value (missing metrics) are filtered out before the response + DB write.
+    kpis = [k for k in extractor.extract(text_content, ticker=request.ticker) if k.value is not None]
 
     db = _db()
     company_id = db.upsert_company(request.ticker, request.name, request.sector)

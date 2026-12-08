@@ -20,3 +20,4 @@ frontend/dist/
 # Data files (keep directory structure)
 data/raw_pdfs/*.pdf
 data/markdown/*.md
+data/extracted_kpis/*.json

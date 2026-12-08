@@ -275,17 +275,30 @@ def _window_groups(sentences: list[str], max_sentences: int) -> list[list[int]]:
     return groups
 
 
+# Sentinel distinguishing "embedder omitted" (default Ollama builder) from an
+# explicit ``embedder=None`` (deterministic windowed chunking, no Ollama calls).
+_UNSET = object()
+
+
 class SemanticChunker:
     """Embedding-based semantic chunker for filing Markdown.
 
     The chunker is import-safe: it performs no I/O on construction. Ollama is
     only contacted when :meth:`chunk_markdown` is called (or when the embedder
     is probed), so the module can be unit-tested with fakes.
+
+    ``embedder`` semantics:
+
+    * omitted (default) - an ``OllamaEmbeddings`` client is built (degrades to
+      windowed chunking if Ollama is unreachable).
+    * an embedder object - used as-is (``embed_documents`` / ``embed_query``).
+    * explicit ``None`` - embeddings are disabled: fast, deterministic
+      windowed chunking with no Ollama calls.
     """
 
     def __init__(
         self,
-        embedder: Any | None = None,
+        embedder: Any | None = _UNSET,
         cosine_threshold: float = 0.7,
         max_sentences: int = 12,
         base_url: str | None = None,
@@ -293,13 +306,13 @@ class SemanticChunker:
     ) -> None:
         self.cosine_threshold = cosine_threshold
         self.max_sentences = max_sentences
-        if embedder is not None:
-            self._embedder = embedder
-        else:
+        if embedder is _UNSET:
             self._embedder = _build_ollama_embedder(
                 base_url or _env("OLLAMA_BASE_URL", DEFAULT_OLLAMA_BASE_URL),
                 model or _env("OLLAMA_EMBEDDING_MODEL", DEFAULT_EMBEDDING_MODEL),
             )
+        else:
+            self._embedder = embedder
         self.base_url = base_url or _env("OLLAMA_BASE_URL", DEFAULT_OLLAMA_BASE_URL)
         self.model = model or _env("OLLAMA_EMBEDDING_MODEL", DEFAULT_EMBEDDING_MODEL)
 
