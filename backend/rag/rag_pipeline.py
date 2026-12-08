@@ -9,10 +9,14 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 from chunking.semantic_chunker import Chunk, SemanticChunker
 from llm.ollama_llm import OllamaLLMClient
 from vectorstore.pinecone_store import PineconeStore
+
+if TYPE_CHECKING:
+    from database.azure_sql import AzureSQL
 
 
 @dataclass
