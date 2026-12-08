@@ -3,4 +3,5 @@
 // (permissions, MCP servers, model/agent selection) as the project evolves.
 // Keep this file valid JSONC so it never breaks Kilo.
 {
+  "$schema": "https://app.kilo.ai/config.json"
 }
