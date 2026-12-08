@@ -10,8 +10,14 @@ These are non-negotiable unless a phase explicitly documents a deviation.
   multiple layers; leaf modules must not import upward or across layers.
 - **No new frameworks.** Do not add a new framework or major dependency
   outside the approved stack (Python 3.12, FastAPI, LangChain, Ollama,
-  Pinecone, Azure OpenAI, Azure SQL, SQLAlchemy, React + Vite + TypeScript,
+  Pinecone, Azure SQL, SQLAlchemy, React + Vite + TypeScript,
   Docker Compose). Justify any exception in the PR/commit message.
+- **LLM brain = local Ollama only.** All LLM chat, KPI extraction, and RAG
+  synthesis must run against the local Ollama server (`http://localhost:11434`
+  / `http://localhost:11434/v1`) using `qwen3.5:4b` (embeddings:
+  `nomic-embed-text`). Microsoft Azure is database-only: `AZURE_SQL_*` stays
+  for Azure SQL persistence; any Azure OpenAI LLM usage (`AzureOpenAI`,
+  `AzureChatOpenAI`, `azure_openai.py`, `AZURE_OPENAI_*`) is prohibited.
 - **Secrets.** Never hardcode keys, connection strings, or credentials in
   code or files. Read all configuration from the environment; `.env` is
   gitignored and `.env.example` is the only committed template.

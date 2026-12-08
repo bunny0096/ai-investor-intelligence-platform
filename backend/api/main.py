@@ -7,12 +7,18 @@ Run locally with:
 from __future__ import annotations
 
 import os
+from pathlib import Path
 
+from dotenv import load_dotenv
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from api.routes import compare, dashboard, documents, research
 from api.schemas import HealthResponse
+
+# Load the backend-local .env (if present). Does not override variables already
+# set in the environment (e.g. those injected by Docker Compose via env_file).
+load_dotenv(Path(__file__).resolve().parents[1] / ".env")
 
 app = FastAPI(
     title="AI-Powered Investor Intelligence Platform",
@@ -37,9 +43,9 @@ def health() -> HealthResponse:
         status="ok",
         version=app.version,
         services={
-            "ollama": os.getenv("OLLAMA_BASE_URL", "not-configured"),
+            "ollama": os.getenv("OLLAMA_BASE_URL", "http://localhost:11434"),
+            "ollama_llm": os.getenv("OLLAMA_LLM_MODEL", "qwen3.5:4b"),
             "pinecone": "configured" if os.getenv("PINECONE_API_KEY") else "not-configured",
-            "azure_openai": "configured" if os.getenv("AZURE_OPENAI_API_KEY") else "not-configured",
             "azure_sql": "configured" if os.getenv("AZURE_SQL_SERVER") else "not-configured",
         },
     )

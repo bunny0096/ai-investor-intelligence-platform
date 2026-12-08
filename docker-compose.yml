@@ -1,6 +1,7 @@
 # Local orchestration for the AI-Powered Investor Intelligence Platform.
-# Pinecone and Azure SQL/Azure OpenAI are hosted services (configured via .env),
-# so only Ollama, the backend, and the frontend run in Compose.
+# Pinecone and Azure SQL are hosted services (configured via .env); Ollama
+# (embeddings + local LLM) runs in Compose, so only Ollama, the backend, and
+# the frontend run in Compose.
 
 services:
   ollama:
@@ -21,6 +22,7 @@ services:
     environment:
       # Inside the Compose network the Ollama service is reachable by name.
       OLLAMA_BASE_URL: http://ollama:11434
+      OLLAMA_LLM_BASE_URL: http://ollama:11434/v1
     depends_on:
       - ollama
     volumes:

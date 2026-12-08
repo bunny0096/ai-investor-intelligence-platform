@@ -7,13 +7,13 @@ Guidance for AI coding agents (Kilo, and others) working in this repository.
 AI-Powered Investor Intelligence Platform. An end-to-end financial document
 intelligence pipeline: ingest SEC/10-K filings (PDF), convert to Markdown,
 semantically chunk, embed with Ollama, store vectors in Pinecone, extract
-KPIs with Azure OpenAI, persist to Azure SQL, serve through a FastAPI API, and
-visualize in a React frontend. Orchestration is Docker Compose.
+KPIs with local Ollama (`qwen3.5:4b`), persist to Azure SQL, serve through a
+FastAPI API, and visualize in a React frontend. Orchestration is Docker Compose.
 
 ## Tech stack
 
-- Backend: Python 3.12, FastAPI, LangChain, Ollama, Pinecone, Azure OpenAI,
-  Azure SQL (SQLAlchemy + pyodbc).
+- Backend: Python 3.12, FastAPI, LangChain, Ollama (local LLM + embeddings),
+  Pinecone, Azure SQL (SQLAlchemy + pyodbc).
 - Frontend: React + TypeScript + Vite, served via nginx.
 - Infra: Docker Compose. Phase 13 (AKS) is intentionally out of scope.
 
@@ -25,7 +25,7 @@ visualize in a React frontend. Orchestration is Docker Compose.
 4. Semantic chunking
 5. Ollama embeddings
 6. Pinecone vector store
-7. KPI extraction (Azure OpenAI)
+7. KPI extraction (local Ollama)
 8. Azure SQL persistence
 9. RAG pipeline
 10. FastAPI REST API

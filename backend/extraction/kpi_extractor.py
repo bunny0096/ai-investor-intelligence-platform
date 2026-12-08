@@ -1,7 +1,7 @@
-"""KPI extraction from filing text via Azure OpenAI (Phase 7).
+"""KPI extraction from filing text via local Ollama (Phase 7).
 
-Asks the model to pull structured financial KPIs out of a filing slice and
-parse the JSON tolerantly. The extractor is import-safe: the LLM client is
+Asks the local model to pull structured financial KPIs out of a filing slice
+and parse the JSON tolerantly. The extractor is import-safe: the LLM client is
 only constructed when `extract` is called (or injected for tests).
 """
 
@@ -10,14 +10,14 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
-from llm.azure_openai import AzureOpenAI
+from pydantic import BaseModel, Field
+
+from llm.ollama_llm import OllamaLLMClient
 
 _SYSTEM = (
     "You extract financial KPIs from SEC filing text. "
     "Return ONLY valid JSON matching the requested schema."
 )
-
-_KPI_KEYS = ("metric_name", "value", "unit", "period", "confidence")
 
 
 @dataclass
@@ -38,39 +38,59 @@ class KPI:
         }
 
 
+class KPIRecord(BaseModel):
+    """One extracted KPI as returned by the model."""
+
+    metric_name: str
+    value: float
+    unit: str | None = None
+    period: str | None = None
+    confidence: float | None = None
+
+
+class KPIPayload(BaseModel):
+    """Phase 7 structured KPI extraction payload."""
+
+    kpis: list[KPIRecord] = Field(default_factory=list)
+    citations: list[str] = Field(default_factory=list)
+
+
 def _build_prompt(text: str, ticker: str | None) -> str:
     scope = f" for ticker {ticker}" if ticker else ""
     return (
-        f"Extract the key financial KPIs{scope} from the following filing text.\n"
-        'Return JSON: {"kpis":[{"metric_name","value","unit","period","confidence"}]}\n'
+        f"Extract the key financial KPIs{scope} from the following filing text. "
+        "Focus on: Revenue, Net Income, Operating Cash Flow, Free Cash Flow, "
+        "Total Debt, and Operating Margin.\n"
+        'Return JSON: {"kpis":[{"metric_name","value","unit","period","confidence"}],'
+        '"citations":["source chunk / page references"]}\n'
         f"\nFiling text:\n---\n{text}\n---\n"
     )
 
 
 class KPIExtractor:
-    """Extract KPIs from a text slice using a structured LLM call."""
+    """Extract KPIs from a text slice using a structured LLM call (local Ollama)."""
 
-    def __init__(self, llm: AzureOpenAI | None = None) -> None:
+    def __init__(self, llm: OllamaLLMClient | None = None) -> None:
         self._llm = llm
 
     def extract(self, text: str, ticker: str | None = None) -> list[KPI]:
-        llm = self._llm or AzureOpenAI()
-        payload = llm.extract_json(_build_prompt(text, ticker), system=_SYSTEM)
+        llm = self._llm or OllamaLLMClient()
+        payload = llm.generate_structured(
+            _build_prompt(text, ticker), schema=KPIPayload, system=_SYSTEM
+        )
         out: list[KPI] = []
-        for item in payload.get("kpis", []):
-            if not isinstance(item, dict):
-                continue
+        for item in payload.kpis:
             try:
-                value = float(item.get("value", 0.0))
+                value = float(item.value)
             except (TypeError, ValueError):
                 continue
             out.append(
                 KPI(
-                    metric_name=str(item.get("metric_name", "")),
+                    metric_name=item.metric_name,
                     value=value,
-                    unit=item.get("unit"),
-                    period=item.get("period"),
-                    confidence=item.get("confidence"),
+                    unit=item.unit,
+                    period=item.period,
+                    confidence=item.confidence,
                 )
             )
         return out

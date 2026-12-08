@@ -1,8 +1,8 @@
 """Retrieval-augmented generation over filings (Phase 9).
 
 Ties the pieces together: embed a query with Ollama, retrieve top-k chunks
-from Pinecone, and have Azure OpenAI answer using only that context. Each
-answer returns the text plus its citations.
+from Pinecone, and have the local Ollama model answer using only that
+context. Each answer returns the text plus its citations.
 """
 
 from __future__ import annotations
@@ -11,7 +11,7 @@ import os
 from dataclasses import dataclass, field
 
 from chunking.semantic_chunker import Chunk, SemanticChunker
-from llm.azure_openai import AzureOpenAI
+from llm.ollama_llm import OllamaLLMClient
 from vectorstore.pinecone_store import PineconeStore
 
 
@@ -44,11 +44,11 @@ class RAGPipeline:
     def __init__(
         self,
         store: PineconeStore | None = None,
-        llm: AzureOpenAI | None = None,
+        llm: OllamaLLMClient | None = None,
         chunker: SemanticChunker | None = None,
     ) -> None:
         self.store = store or PineconeStore()
-        self.llm = llm or AzureOpenAI()
+        self.llm = llm or OllamaLLMClient()
         self.chunker = chunker or SemanticChunker()
 
     def answer(self, question: str, top_k: int = 5, ticker: str | None = None) -> Answer:
