@@ -177,7 +177,7 @@ def validate_ollama(
         ) from exc
 
     available = [m.get("name") for m in response.json().get("models", [])]
-    if expected_model not in available:
+    if not _model_available(available, expected_model):
         raise OllamaUnavailableError(
             f"Ollama is reachable at {native_base}, but model "
             f"'{expected_model}' is not pulled. Available: {available or 'none'}. "
@@ -185,6 +185,11 @@ def validate_ollama(
             "to one of the available models."
         )
     return available
+
+
+def _model_available(available: list[str], model: str) -> bool:
+    """True when ``model`` is pulled, tolerating Ollama ``name:tag`` suffixes."""
+    return any(name == model or name.startswith(f"{model}:") for name in available)
 
 
 class OllamaLLMClient:

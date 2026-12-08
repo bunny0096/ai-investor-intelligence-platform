@@ -30,10 +30,10 @@ PDF 10-K  ──►  Ingestion (PDF→Markdown)  ──►  Semantic chunking
 
 ```
 backend/            Python pipeline + FastAPI service
-  ingestion/        PDF → Markdown
+  ingestion/        PDF → Markdown + Pinecone ingestion (ingest_pinecone.py)
   chunking/         semantic chunker
   llm/              Local Ollama LLM client
-  vectorstore/      Pinecone store
+  vectorstore/      Pinecone store + Ollama embedder
   extraction/       KPI extractor
   database/         Azure SQL (schema.sql + azure_sql.py)
   rag/              RAG pipeline
