@@ -7,14 +7,16 @@ Run locally with:
 from __future__ import annotations
 
 import os
+import asyncio
 from pathlib import Path
 
 from dotenv import load_dotenv
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from api.routes import compare, dashboard, documents, research
+from api.routes import compare, dashboard, documents, research, companies, kpis
 from api.schemas import HealthResponse
+from api.deps import get_health_status
 
 # Load the backend-local .env (if present). Does not override variables already
 # set in the environment (e.g. those injected by Docker Compose via env_file).
@@ -33,19 +35,58 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-for router in (documents.router, dashboard.router, compare.router, research.router):
-    app.include_router(router)
+for router in (
+        documents,
+        dashboard,
+        compare,
+        research,
+        companies,
+        kpis,
+    ):
+    app.include_router(router, prefix="/api")
 
 
 @app.get("/health", response_model=HealthResponse, tags=["health"])
+@app.get("/api/health", response_model=HealthResponse, tags=["health"])
 def health() -> HealthResponse:
-    return HealthResponse(
-        status="ok",
-        version=app.version,
-        services={
-            "ollama": os.getenv("OLLAMA_BASE_URL", "http://localhost:11434"),
-            "ollama_llm": os.getenv("OLLAMA_LLM_MODEL", "qwen3.5:4b"),
-            "pinecone": "configured" if os.getenv("PINECONE_API_KEY") else "not-configured",
-            "azure_sql": "configured" if os.getenv("AZURE_SQL_SERVER") else "not-configured",
-        },
-    )
+    """Fast health check with ~2s timeout per service probe (total ~2-3s)."""
+    try:
+        # Run health checks concurrently with timeouts
+        status = get_health_status()
+        
+        # Determine overall status
+        overall_status = "ok"
+        if any(s == "error" for s in status.values()):
+            overall_status = "degraded"
+        if all(s == "not-configured" for s in status.values() if s != "unknown"):
+            overall_status = "not-configured"
+            
+        return HealthResponse(
+            status=overall_status,
+            version=app.version,
+            services=status,
+        )
+    except Exception as e:
+        # Fast failure for health check errors
+        return HealthResponse(
+            status="error",
+            version=app.version,
+            services={
+                "ollama": "error",
+                "ollama_llm": "error",
+                "pinecone": "error",
+                "azure_sql": "error",
+            },
+        )
+
+
+@app.get("/", tags=["root"])
+def root() -> dict:
+    """Root endpoint with API info."""
+    return {
+        "name": app.title,
+        "version": app.version,
+        "description": app.description,
+        "docs_url": "/docs",
+        "redoc_url": "/redoc",
+    }

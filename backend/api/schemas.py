@@ -83,6 +83,7 @@ class ComparisonRow(BaseModel):
 class CompareResponse(BaseModel):
     rows: list[ComparisonRow]
     as_of: datetime
+    summary: str = ""
 
 
 class DashboardSummary(BaseModel):

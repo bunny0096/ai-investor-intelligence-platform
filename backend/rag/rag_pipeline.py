@@ -46,21 +46,35 @@ class RAGPipeline:
         store: PineconeStore | None = None,
         llm: OllamaLLMClient | None = None,
         chunker: SemanticChunker | None = None,
+        db: AzureSQL | None = None,
     ) -> None:
         self.store = store or PineconeStore()
         self.llm = llm or OllamaLLMClient()
         self.chunker = chunker or SemanticChunker()
+        self.db = db  # Optional for KPI enrichment
 
-    def answer(self, question: str, top_k: int = 5, ticker: str | None = None) -> Answer:
+    def answer(self, question: str, top_k: int = 5, ticker: str | None = None, fiscal_year: int | None = None) -> Answer:
         vector = _embed_query(question)
         filters = {"ticker": ticker} if ticker else None
         retrieved = self.store.query(vector, top_k=top_k, filters=filters)
 
-        context = _format_context(retrieved)
+                # Fetch KPIs from AzureSQL if available and ticker/fiscal_year are provided
+        kpi_context = ""
+        if self.db and ticker and fiscal_year:
+            try:
+                kpis = self.db.get_kpis(ticker, fiscal_year)
+                if kpis:
+                    kpi_context = "\nKPIs:\n" + "\n".join([f"{k['metric_name']}: {k['value']} {k['unit']}" for k in kpis])
+            except Exception as e:
+                # Log warning but proceed without KPIs
+                pass
+
+        # Combine Pinecone context and KPI context
+        full_context = _format_context(retrieved) + ("\n" + kpi_context if kpi_context else "")
         prompt = (
             "Answer the investor question using ONLY the context below. "
             "Cite the source for each claim.\n\n"
-            f"Context:\n{context}\n\nQuestion: {question}"
+            f"Context:\n{full_context}\n\nQuestion: {question}"
         )
         text_answer = self.llm.complete(
             prompt,
